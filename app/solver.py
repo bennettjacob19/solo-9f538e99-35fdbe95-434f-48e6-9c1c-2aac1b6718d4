@@ -250,7 +250,7 @@ def solve(listening: list[dict], traffic: list[dict],
         replay = simulate_replay(listening, rules, traffic)
         audit = audit_all_sources(
             listening, rules,
-            extra_sources=[f["source"] for f in traffic])
+            extra_sources=[(f["source"], f["group"]) for f in traffic])
         assert replay["cpu_frames"] == best_cpu, (replay["cpu_frames"], best_cpu)
         assert replay["all_correct"] and audit["all_correct"]
 

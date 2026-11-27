@@ -41,9 +41,20 @@
   <h3>
     {% if result.code == 'no_solution' %}无解：两项上限无法同时守住
     {% elif result.code == 'publish_failed' %}模拟发布失败
+    {% elif result.code == 'port_mismatch' %}端口核对不符：已拒绝下发
     {% else %}候选规则校验失败{% endif %}
   </h3>
   <p class="error-message">{{ result.message }}</p>
+  {% if result.solution and result.solution.audit %}
+  <div class="diag-grid">
+    <div>全源核对探针：<b>{{ result.solution.audit.probe_count }}</b>
+      （精确 {{ result.solution.audit.exact_probe_count }} + 每组通用 1）</div>
+    <div>错配探针：<b>{{ result.solution.audit.problem_count }}</b></div>
+    <div>覆盖组：<b>{{ result.solution.audit.groups|length }}</b></div>
+  </div>
+  <p class="small muted">精确监听源与精确硬件规则源即使本轮回放没有流量也会逐组核对；
+    同组其余源共享通用路径，按“通用源”一类判定。详情可到版本记录打开该修订按组查看。</p>
+  {% endif %}
   {% if result.solution %}
   <div class="diag-grid">
     <div>硬件上限：<b>{{ result.solution.hw_limit }}</b> 条</div>
@@ -154,7 +165,8 @@
     <li>硬件表项动作：<b>0～2 个出端口</b>（0 个即硬件丢弃）或<b>交 CPU</b>；未命中也交 CPU。</li>
     <li>CPU 严格按监听表（同样 (S,G) 优先于 (*,G)）转发。</li>
     <li>每帧的<b>实际出端口集合</b>必须与匹配到的监听表端口集合<b>完全一致</b>（顺序无关）。</li>
-    <li>求解结果对任意源都正确：除枚举精确源外，另用一个“通用源”探针覆盖所有未列出的源。</li>
+    <li>求解结果对任意源都正确：逐组枚举精确监听源 / 精确硬件规则源（即使未回放也核对），
+      每组再加一个“通用源”探针覆盖所有其余源；核对总数只随精确源组键与组数线性增长。</li>
   </ul>
 </section>
 

@@ -17,6 +17,7 @@ class ApiTest(unittest.TestCase):
             "DB_PATH": self.db,
             "PUBLISH_DELAY": 0,
             "PUBLISH_FAIL_RATE": 0,
+            "CONVERSION_ENABLED": False,
         })
         self.client = self.app.test_client()
 

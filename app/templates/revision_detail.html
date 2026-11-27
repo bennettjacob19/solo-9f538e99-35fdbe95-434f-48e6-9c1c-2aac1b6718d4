@@ -24,9 +24,24 @@
   </div>
   {% endif %}
 
+  {# ============== legacy conversion banner ============== #}
+  {% if conversion and conversion.status != 'done' %}
+  <div class="panel warn-panel" style="margin:12px 0">
+    <h3 style="margin-top:0">旧记录转换中（{{ conversion.status }}）</h3>
+    <p class="small">
+      这条失败记录沿用升级前的 SQLite 卷，旧版内嵌了完整逐源探针，正在后台转换为按组明细。
+      转换期间仍可查看本页的原始失败原因；转换完成前不会显示半份诊断。
+    </p>
+    <p class="small">进度：{{ conversion.done_groups }} / {{ conversion.total_groups }} 组
+      {% if conversion.updated_at %} · 最近更新 {{ conversion.updated_at }}{% endif %}
+    </p>
+    <p class="small muted">转换期间当前版的回放、试发与新提交不受影响。</p>
+  </div>
+  {% endif %}
+
   {% set p = rev.payload %}
 
-  {% if rev.status == 'published' %}
+  {% if rev.status == 'published' and p %}
     <div class="banner-stats">
       <span>硬件表项 <b>{{ p.rules|length }}</b> / {{ p.limits.hw }}</span>
       <span>回放 CPU 帧 <b>{{ p.solver.cpu_frames }}</b> / {{ p.limits.cpu }}</span>
@@ -74,11 +89,26 @@
       {% endfor %}
       </tbody>
     </table>
-  {% else %}
-    {% if p.solution %}
-      <h3 class="section-title">求解诊断</h3>
+
+  {% elif p %}
+    {# ============== failure record (v2 or converted) ============== #}
+    {% if p.audit_summary %}
+    <div class="banner-stats">
+      <span>核对探针 <b>{{ p.audit_summary.probe_count }}</b></span>
+      <span>错配探针 <b>{{ p.audit_summary.problem_count }}</b></span>
+      <span>覆盖组 <b>{{ p.audit_summary.groups_total }}</b>
+        （{{ p.audit_summary.groups_with_problems }} 组有错配）</span>
+    </div>
+    {% endif %}
+
+    {% if p.solution and p.solution.reason is defined %}
+      <h3 class="section-title">求解诊断（摘要）</h3>
+      <pre class="json-box">{{ p.solution | tojson(indent=2) }}</pre>
+    {% elif p.solution %}
+      <h3 class="section-title">求解诊断（摘要）</h3>
       <pre class="json-box">{{ p.solution | tojson(indent=2) }}</pre>
     {% endif %}
+
     {% if p.would_publish %}
       <h3 class="section-title">已求出但未能发布的候选规则（未生效）</h3>
       <table class="data-table">
@@ -94,10 +124,78 @@
         </tbody>
       </table>
     {% endif %}
+
+    <h3 class="section-title">失败逐组端口核对（按组打开，每次只读一组明细）</h3>
+    {% if view.diagnostic_groups %}
+    <table class="data-table">
+      <thead><tr><th>组 G</th><th>错配精确源数</th><th>其余源是否错配</th><th></th></tr></thead>
+      <tbody>
+      {% for g in view.diagnostic_groups %}
+        <tr class="{{ 'active-row' if selected_group == g.group else '' }}">
+          <td><code>{{ g.group }}</code></td>
+          <td>{{ g.exact_mismatch_count }}</td>
+          <td>{% if g.has_generic_mismatch %}<span class="badge bad">是（举一例）</span>
+              {% else %}<span class="muted">否</span>{% endif %}</td>
+          <td><a class="btn tiny ghost"
+                href="{{ url_for('web.revision_group_detail', revision_id=rev.id, group_addr=g.group) }}">
+              {% if selected_group == g.group %}当前组 ✓{% else %}打开本组{% endif %}</a></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    {% if selected_diag %}
+    <h4 class="section-title">组 <code>{{ selected_diag.group }}</code> 的错配明细</h4>
+    <p class="small muted">
+      精确源：列出本组<b>全部</b>错配的 (S,G)；“其余源”代表所有非精确源，若有错配只举一例。
+      每行同时给出实际出端口与监听应到端口。
+    </p>
+    <table class="data-table">
+      <thead><tr><th>类别</th><th>源 S</th><th>转发方式 / 硬件命中</th>
+        <th>实际出端口</th><th>应到端口（监听）</th></tr></thead>
+      <tbody>
+      {% for d in selected_diag.exact_mismatches %}
+        <tr class="row-bad">
+          <td><span class="badge sg">精确源 (S,G)</span></td>
+          <td><code>{{ d.source }}</code></td>
+          <td class="small">{{ d.via }} · {{ d.hw_match or '未命中' }} · 监听 {{ d.listening_match or '无' }}</td>
+          <td>{{ port_chips(d.actual_ports) }}</td>
+          <td>{{ port_chips(d.required_ports) }}</td>
+        </tr>
+      {% endfor %}
+      {% if selected_diag.generic_mismatch_example %}
+        {% set d = selected_diag.generic_mismatch_example %}
+        <tr class="row-bad">
+          <td><span class="badge star">其余源（举例）</span></td>
+          <td><code>{{ d.source }}</code></td>
+          <td class="small">{{ d.via }} · {{ d.hw_match or '未命中' }} · 监听 {{ d.listening_match or '无' }}</td>
+          <td>{{ port_chips(d.actual_ports) }}</td>
+          <td>{{ port_chips(d.required_ports) }}</td>
+        </tr>
+      {% endif %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% else %}
+      <p class="muted small">该记录没有逐组端口错配明细（例如无解场景，或审计全部通过）。</p>
+    {% endif %}
+
     {% if p.input %}
       <h3 class="section-title">提交内容（规范化后）</h3>
-      <pre class="json-box">{{ p.input | tojson(indent=2) }}</pre>
+      <p class="small muted">
+        完整输入最多 500 行，页面不内嵌以免记录过大；可调用
+        <code>GET /api/revisions/{{ rev.id }}</code> 获取结构化 JSON。
+      </p>
+      <div class="diag-grid">
+        <div>监听表行数：<b>{{ p.input.listening|length }}</b></div>
+        <div>流量行数：<b>{{ p.input.traffic|length }}</b></div>
+        <div>硬件上限：<b>{{ p.input.limits.hw }}</b></div>
+        <div>CPU 上限：<b>{{ p.input.limits.cpu }}</b></div>
+      </div>
     {% endif %}
+  {% else %}
+    {# legacy record still converting: only summary columns exist #}
+    <p class="muted">完整候选与逐组诊断将在转换完成后在此显示；当前可先在上方看到原始失败原因与转换进度。</p>
   {% endif %}
 </section>
 {% endblock %}

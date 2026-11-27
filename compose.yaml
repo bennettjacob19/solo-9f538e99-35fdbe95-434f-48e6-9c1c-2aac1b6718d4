@@ -16,6 +16,9 @@ services:
       PUBLISH_DELAY: "${PUBLISH_DELAY:-0.6}"
       # Set e.g. 0.2 to exercise random publish failures (off by default).
       PUBLISH_FAIL_RATE: "${PUBLISH_FAIL_RATE:-0}"
+      # Background conversion of pre-upgrade (v1) records into compact
+      # per-group diagnostics (1 = on, the default; set 0 to disable).
+      CONVERSION_ENABLED: "${CONVERSION_ENABLED:-1}"
     volumes:
       - drill-data:/data
     healthcheck:

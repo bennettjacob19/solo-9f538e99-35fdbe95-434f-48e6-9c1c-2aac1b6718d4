@@ -33,6 +33,7 @@ class ConcurrencyTest(unittest.TestCase):
             "TESTING": True,
             "DB_PATH": os.path.join(self.tmp, "c.db"),
             "PUBLISH_DELAY": 0,
+            "CONVERSION_ENABLED": False,
         })
         self.client = self.app.test_client()
         self.blocking = BlockingPublisher()

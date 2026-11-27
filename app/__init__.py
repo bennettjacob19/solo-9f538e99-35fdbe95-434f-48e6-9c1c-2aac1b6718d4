@@ -5,6 +5,7 @@ import os
 
 from flask import Flask
 
+from .conversion import ConversionService
 from .examples import EXAMPLES
 from .publisher import Publisher
 from .services import DrillService
@@ -20,6 +21,8 @@ def create_app(config: dict | None = None) -> Flask:
         DB_PATH=os.environ.get("DB_PATH", default_db),
         PUBLISH_DELAY=float(os.environ.get("PUBLISH_DELAY", "0.6")),
         PUBLISH_FAIL_RATE=float(os.environ.get("PUBLISH_FAIL_RATE", "0")),
+        # The background converter can be disabled (tests drive it manually).
+        CONVERSION_ENABLED=os.environ.get("CONVERSION_ENABLED", "1") != "0",
         JSON_AS_ASCII=False,
     )
     if config:
@@ -31,13 +34,19 @@ def create_app(config: dict | None = None) -> Flask:
         fail_rate=app.config["PUBLISH_FAIL_RATE"],
     )
     service = DrillService(storage, publisher)
+    conversion = ConversionService(
+        storage, enabled=bool(app.config["CONVERSION_ENABLED"]))
+    service.conversion = conversion
     app.extensions["drill_service"] = service
     app.extensions["drill_storage"] = storage
+    app.extensions["drill_conversion"] = conversion
 
     from .routes import bp
     app.register_blueprint(bp)
 
     _seed_if_empty(service)
+
+    conversion.start()
 
     return app
 

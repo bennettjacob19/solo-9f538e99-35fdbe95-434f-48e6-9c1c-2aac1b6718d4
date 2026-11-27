@@ -26,6 +26,7 @@
 {%- if status == 'published' -%}<span class="badge ok">已发布</span>
 {%- elif status == 'no_solution' -%}<span class="badge bad">无解</span>
 {%- elif status == 'publish_failed' -%}<span class="badge bad">发布失败</span>
+{%- elif status == 'port_mismatch' -%}<span class="badge bad">端口不符·拒绝下发</span>
 {%- elif status == 'invalid_rules' -%}<span class="badge warn">规则校验失败</span>
 {%- else -%}<span class="badge">{{ status }}</span>{%- endif -%}
 {%- endmacro %}

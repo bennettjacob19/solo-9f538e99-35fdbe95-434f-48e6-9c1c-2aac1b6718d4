@@ -1,14 +1,29 @@
 """HTTP routes: server-rendered drill console + JSON API."""
 from __future__ import annotations
 
-from flask import (Blueprint, current_app, jsonify, redirect, render_template,
-                   request, url_for)
+from flask import (Blueprint, abort, current_app, jsonify, redirect,
+                   render_template, request, url_for)
 
 from .examples import EXAMPLES
 from .model import normalize_traffic
 from .netutils import ValidationError, parse_ipv4
 
 bp = Blueprint("web", __name__)
+
+# HTTP status for HTML form failures (the JSON API keeps its historical
+# contract: no_solution -> 409, publish_failed -> 502, invalid input -> 400).
+_FAILURE_HTTP_STATUS = {
+    "no_solution": 422,
+    "invalid_rules": 422,
+    "port_mismatch": 422,
+    "publish_failed": 502,
+}
+_API_FAILURE_HTTP_STATUS = {
+    "no_solution": 409,
+    "invalid_rules": 422,
+    "port_mismatch": 422,
+    "publish_failed": 502,
+}
 
 
 def service():
@@ -55,8 +70,7 @@ def submit_drill_form():
         return redirect(url_for("web.revision_detail",
                                 revision_id=result["revision_id"], new=1))
 
-    status = {"no_solution": 422, "invalid_rules": 422,
-              "publish_failed": 502}.get(result.get("code"), 400)
+    status = _FAILURE_HTTP_STATUS.get(result.get("code"), 400)
     return render_template(
         "dashboard.html", active=svc.active_revision(),
         examples=EXAMPLES, form_model=form_model,
@@ -68,7 +82,8 @@ def rules_page():
     svc = service()
     rev_id = request.args.get("revision_id", type=int)
     rev, snapshot = _resolve_revision(svc, rev_id)
-    revisions = svc.storage.list_revisions()
+    # Summary rows only (no payload_json) — cheap even with a huge history.
+    revisions = svc.storage.list_published_summaries()
     return render_template("rules.html", rev=rev, snapshot=snapshot,
                            revisions=revisions)
 
@@ -77,19 +92,22 @@ def rules_page():
 def replay_page():
     svc = service()
     rev_id = request.args.get("revision_id", type=int)
+    group_addr = request.args.get("group")
 
     run = None
     run_id = request.args.get("run", type=int)
     if run_id:
-        run = svc.storage.get_replay_run(run_id)
+        run = svc.get_replay_run_view(run_id, group_addr=group_addr)
         # A run is always rendered against the whole revision snapshot it used.
         if rev_id is None and run is not None:
             rev_id = run["revision_id"]
 
     rev, snapshot = _resolve_revision(svc, rev_id)
     recent_runs = svc.storage.list_replay_runs()
-    revisions = [r for r in svc.storage.list_revisions()
-                 if r["status"] == "published"]
+    # Picker reads summary columns only: even a run history full of large
+    # records never loads per-flow rows, and the current published version is
+    # always selectable regardless of recent failures.
+    revisions = svc.storage.list_published_summaries()
     return render_template(
         "replay.html", rev=rev, snapshot=snapshot, run=run,
         trial=None, trial_error=None, recent_runs=recent_runs,
@@ -136,7 +154,7 @@ def trial_send_form():
     rev, snapshot = _resolve_revision(
         svc, trial.get("revision_id") if trial and trial.get("revision_id") else rev_id)
     run_id = request.args.get("run", type=int)
-    run = svc.storage.get_replay_run(run_id) if run_id else None
+    run = svc.get_replay_run_view(run_id) if run_id else None
     return render_template(
         "replay.html", rev=rev, snapshot=snapshot, run=run,
         trial=trial, trial_error=trial_error,
@@ -148,8 +166,10 @@ def trial_send_form():
 @bp.get("/revisions")
 def revisions_page():
     svc = service()
+    # Summary-only query: payload_json is never deserialised, so a history
+    # full of near-100MB failure rows stays fast.
     revisions = svc.storage.list_revisions(limit=100)
-    active = svc.active_revision()
+    active = svc.active_revision_summary()
     return render_template("revisions.html", revisions=revisions,
                            active_id=active["id"] if active else None)
 
@@ -157,13 +177,54 @@ def revisions_page():
 @bp.get("/revisions/<int:revision_id>")
 def revision_detail(revision_id: int):
     svc = service()
-    rev = svc.storage.get_revision(revision_id)
-    active = svc.active_revision()
-    if rev is None:
+    summary = svc.storage.get_revision_summary(revision_id)
+    if summary is None:
         return render_template("not_found.html"), 404
-    return render_template("revision_detail.html", rev=rev,
-                           active_id=active["id"] if active else None,
-                           just_published=request.args.get("new") == "1")
+    active = svc.active_revision_summary()
+
+    # Opening a still-legacy failure record enqueues / prioritises its
+    # conversion; the original failure reason stays visible meanwhile.
+    conversion = None
+    if summary["status"] != "published" and svc.conversion is not None:
+        conversion = svc.conversion.request_revision_conversion(revision_id)
+
+    view = svc.get_failure_record_view(revision_id)
+    if view is None:
+        return render_template("not_found.html"), 404
+
+    return render_template(
+        "revision_detail.html",
+        rev=_template_revision(view, summary),
+        view=view,
+        conversion=conversion if conversion and
+        conversion["status"] != "done" else view["conversion"],
+        active_id=active["id"] if active else None,
+        just_published=request.args.get("new") == "1")
+
+
+@bp.get("/revisions/<int:revision_id>/groups/<group_addr>")
+def revision_group_detail(revision_id: int, group_addr: str):
+    """One group's mismatch diagnostics (the only detail row read)."""
+    svc = service()
+    diag = svc.get_failure_group_detail(revision_id, group_addr)
+    if diag is None:
+        abort(404)
+    if request.args.get("format") == "json":
+        return jsonify(ok=True, revision_id=revision_id, diagnostic=diag)
+    view = svc.get_failure_record_view(revision_id)
+    if view is None:
+        abort(404)
+    summary = view["summary"]
+    active = svc.active_revision_summary()
+    return render_template(
+        "revision_detail.html",
+        rev=_template_revision(view, summary),
+        view=view,
+        conversion=view["conversion"],
+        active_id=active["id"] if active else None,
+        just_published=False,
+        selected_group=group_addr,
+        selected_diag=diag)
 
 
 # ======================================================================
@@ -174,7 +235,7 @@ def revision_detail(revision_id: int):
 def healthz():
     svc = service()
     try:
-        active = svc.active_revision()
+        active = svc.active_revision_summary()
         return jsonify(status="ok",
                        active_revision_id=active["id"] if active else None)
     except Exception as exc:  # pragma: no cover - defensive
@@ -212,8 +273,7 @@ def api_submit_drill():
                        error=exc.to_dict()), 400
     if result.get("ok"):
         return jsonify(result), 201
-    status = {"no_solution": 409, "publish_failed": 502,
-              "invalid_rules": 422}.get(result.get("code"), 400)
+    status = _API_FAILURE_HTTP_STATUS.get(result.get("code"), 400)
     return jsonify(result), status
 
 
@@ -245,6 +305,18 @@ def api_replay():
     if not result.get("ok"):
         return jsonify(result), 409
     return jsonify(result)
+
+
+@bp.get("/api/replay/runs/<int:run_id>")
+def api_replay_run(run_id):
+    """Header + group list, or one group's rows when ``group`` is given."""
+    svc = service()
+    group_addr = request.args.get("group")
+    view = svc.get_replay_run_view(run_id, group_addr=group_addr)
+    if view is None:
+        return jsonify(ok=False, code="not_found",
+                       message="回放记录或组不存在"), 404
+    return jsonify(ok=True, run=view)
 
 
 @bp.post("/api/send")
@@ -280,7 +352,34 @@ def api_evaluate():
 
 @bp.get("/api/revisions")
 def api_revisions():
+    # Summaries only — never loads payload_json.
     return jsonify(service().storage.list_revisions(limit=100))
+
+
+@bp.get("/api/revisions/<int:revision_id>")
+def api_revision_detail(revision_id: int):
+    svc = service()
+    view = svc.get_failure_record_view(revision_id)
+    if view is None:
+        return jsonify(ok=False, code="not_found"), 404
+    return jsonify(ok=True, **_json_failure_view(view))
+
+
+@bp.get("/api/revisions/<int:revision_id>/groups/<group_addr>")
+def api_revision_group(revision_id: int, group_addr: str):
+    svc = service()
+    diag = svc.get_failure_group_detail(revision_id, group_addr)
+    if diag is None:
+        return jsonify(ok=False, code="not_found"), 404
+    return jsonify(ok=True, revision_id=revision_id, diagnostic=diag)
+
+
+@bp.get("/api/conversions")
+def api_conversions():
+    svc = service()
+    kind = request.args.get("kind")
+    return jsonify(ok=True,
+                   conversions=svc.storage.list_conversions(kind=kind))
 
 
 # ======================================================================
@@ -299,8 +398,26 @@ def _resolve_revision(svc, rev_id):
 
 
 def _published_revisions(svc):
-    return [r for r in svc.storage.list_revisions()
-            if r["status"] == "published"]
+    return svc.storage.list_published_summaries()
+
+
+def _template_revision(view: dict, summary: dict) -> dict:
+    """Shape the template expects: scalar columns plus ``payload`` when the
+    record is viewable (v2 or fully converted)."""
+    rev = dict(summary)
+    rev["payload"] = view.get("payload")
+    return rev
+
+
+def _json_failure_view(view: dict) -> dict:
+    out = {
+        "summary": view["summary"],
+        "conversion": view["conversion"],
+        "diagnostic_groups": view["diagnostic_groups"],
+    }
+    if view.get("payload") is not None:
+        out["payload"] = view["payload"]
+    return out
 
 
 def _default_form_model() -> dict:

@@ -30,11 +30,12 @@
 
   <form method="post" action="{{ url_for('web.replay_run_form') }}" class="inline-form">
     <input type="hidden" name="revision_id" value="{{ rev.id }}">
-    <button type="submit" class="btn primary">▶ 开始整轮回放（{{ snapshot.traffic|length }} 条流）</button>
+    <button type="submit" class="btn primary">▶ 开始整轮回放（{{ snapshot.traffic|length }} 条流 /
+      {{ snapshot.traffic | map(attribute='group') | unique | list | length }} 个组）</button>
   </form>
 
   {% if run %}
-    {% set res = run.detail.result %}
+    {% set res = run.detail.result if run.detail else None %}
     <div class="summary-cards">
       <div class="card"><span>总帧数</span><b>{{ run.total_frames }}</b></div>
       <div class="card hw"><span>硬件转发帧</span><b>{{ run.hw_frames }}</b></div>
@@ -42,14 +43,32 @@
       <div class="card {{ 'ok' if run.all_correct else 'bad' }}">
         <span>端口核对</span><b>{% if run.all_correct %}全部一致 ✓{% else %}存在不一致 ✗{% endif %}</b>
       </div>
+      {% if snapshot.limits %}
       <div class="card {{ 'ok' if run.cpu_frames <= snapshot.limits.cpu else 'bad' }}">
         <span>CPU 上限 {{ snapshot.limits.cpu }}</span>
         <b>{% if run.cpu_frames <= snapshot.limits.cpu %}守住 ✓{% else %}超限 ✗{% endif %}</b>
       </div>
+      {% endif %}
     </div>
     <p class="small muted">回放记录 #{{ run.id }} · {{ run.created_at }} ·
-      使用修订 #{{ run.revision_id }}（v{{ run.detail.version }}）</p>
+      使用修订 #{{ run.revision_id }}（v{{ run.detail.version if run.detail and run.detail.version else '—' }}）
+      {% if run.legacy %} · 升级前旧记录（逐组明细按需读取）{% endif %}
+    </p>
 
+    <h3 class="section-title">按组查看（每次只读取所选组的明细）</h3>
+    <form method="get" action="{{ url_for('web.replay_page') }}" class="inline-form">
+      <input type="hidden" name="run" value="{{ run.id }}">
+      <input type="hidden" name="revision_id" value="{{ run.revision_id }}">
+      <label class="small muted">选择组：</label>
+      <select name="group" onchange="this.form.submit()">
+        <option value="">— 仅汇总 —</option>
+        {% for g in run.groups %}
+        <option value="{{ g }}" {{ 'selected' if run.selected_group == g else '' }}>{{ g }}</option>
+        {% endfor %}
+      </select>
+    </form>
+
+    {% if run.rows %}
     <table class="data-table">
       <thead><tr>
         <th>源 S</th><th>组 G</th><th>帧数</th>
@@ -57,7 +76,7 @@
         <th>实际出端口</th><th>监听应到端口</th><th>核对</th>
       </tr></thead>
       <tbody>
-      {% for row in res.rows %}
+      {% for row in run.rows %}
         <tr class="{{ 'row-bad' if not row.correct else '' }}">
           <td><code>{{ row.source }}</code></td>
           <td><code>{{ row.group }}</code></td>
@@ -78,6 +97,9 @@
       {% endfor %}
       </tbody>
     </table>
+    {% else %}
+    <p class="muted small">已选择“仅汇总”：上方卡片是整轮汇总，逐流明细请在下拉框中选择一个组加载。</p>
+    {% endif %}
   {% endif %}
   {% endif %}
 </section>
@@ -121,14 +143,15 @@
 
 {% if recent_runs %}
 <section class="panel">
-  <h2>最近回放记录</h2>
+  <h2>最近回放记录（只读汇总，不含逐流明细）</h2>
   <table class="data-table">
-    <thead><tr><th>#</th><th>时间</th><th>配置修订</th><th>总帧</th><th>硬件帧</th><th>CPU 帧总数</th><th>核对</th><th></th></tr></thead>
+    <thead><tr><th>#</th><th>时间</th><th>配置修订</th><th>组</th><th>总帧</th><th>硬件帧</th><th>CPU 帧总数</th><th>核对</th><th></th></tr></thead>
     <tbody>
     {% for r in recent_runs %}
       <tr>
         <td>{{ r.id }}</td><td class="small">{{ r.created_at }}</td>
         <td>#{{ r.revision_id }}</td>
+        <td class="small">{{ r.groups|length }} 个组</td>
         <td>{{ r.total_frames }}</td><td>{{ r.hw_frames }}</td>
         <td><b>{{ r.cpu_frames }}</b></td>
         <td>{% if r.all_correct %}<span class="badge ok">一致</span>{% else %}<span class="badge bad">不一致</span>{% endif %}</td>

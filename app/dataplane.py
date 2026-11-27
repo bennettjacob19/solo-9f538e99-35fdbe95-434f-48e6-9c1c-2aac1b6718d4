@@ -141,58 +141,13 @@ def simulate_replay(listening: list[dict], rules: list[dict],
     }
 
 
-def audit_all_sources(listening: list[dict], rules: list[dict],
-                      extra_sources: list[str] | None = None) -> dict:
-    """Finite check of the "correct for *every* source" requirement.
-
-    Forwarding behaviour can only differ for source addresses that appear as
-    an exact listening entry or an exact hardware rule.  We therefore probe:
-      * every exact listening source,
-      * every exact hardware-rule source,
-      * every caller-provided source (e.g. replay/trial sources),
-      * one generic source guaranteed not to be any of the above, per group.
-
-    If all probes are exact, the configuration is correct for all IPv4
-    sources, because every unprobed source shares the generic path.
-    """
-    l_idx, h_idx = make_indexes(listening, rules)
-
-    groups = sorted(
-        {e["group"] for e in listening or []} | {r["group"] for r in rules or []},
-        key=lambda g: int(ipaddress.IPv4Address(g)),
-    )
-
-    exact_listen_srcs = {s for (s, _g) in l_idx[0].keys()}
-    exact_rule_srcs = {s for (s, _g) in h_idx[0].keys()}
-    extra = set(extra_sources or [])
-
-    probes: list[dict] = []
-    problems: list[dict] = []
-
-    for group in groups:
-        sources = set(exact_listen_srcs) | set(exact_rule_srcs) | extra
-        group_specific = {s for s in sources
-                          if (s, group) in l_idx[0] or (s, group) in h_idx[0]
-                          or s in extra}
-        for src in sorted(group_specific, key=lambda s: int(ipaddress.IPv4Address(s))):
-            res = forward_frame(l_idx, h_idx, src, group)
-            res["probe_kind"] = "specific"
-            probes.append(res)
-            if not res["correct"]:
-                problems.append(res)
-
-        generic = _unused_source(sources)
-        res = forward_frame(l_idx, h_idx, generic, group)
-        res["probe_kind"] = "generic"
-        probes.append(res)
-        if not res["correct"]:
-            problems.append(res)
-
-    return {"probes": probes, "problem_count": len(problems),
-            "all_correct": not problems}
+def _ip_key(ip: str) -> int:
+    return int(ipaddress.IPv4Address(ip))
 
 
 def _unused_source(used: set[str]) -> str:
+    """Pick a source that is guaranteed not in ``used`` (so it really takes
+    the generic path of the group being probed)."""
     addr = ipaddress.IPv4Address(GENERIC_PROBE)
     for _ in range(4096):
         candidate = str(addr)
@@ -201,3 +156,167 @@ def _unused_source(used: set[str]) -> str:
         addr += 1
     # Extremely unlikely fallback.
     return "192.0.2.254"
+
+
+def _probe(frame_kwargs: dict, l_idx, h_idx, kind: str) -> dict:
+    res = forward_frame(l_idx, h_idx, frame_kwargs["source"],
+                        frame_kwargs["group"])
+    res["probe_kind"] = kind
+    return res
+
+
+def audit_all_sources(listening: list[dict], rules: list[dict],
+                      extra_sources: list[str] | None = None) -> dict:
+    """Finite, linear check of the "correct for *every* source" requirement.
+
+    Forwarding behaviour for a frame sent to group G can only differ between
+    two sources at an exact ``(S, G)`` key that exists in the listening table
+    or in the hardware table.  Every other source takes one shared "generic"
+    path.  It is therefore sufficient — and necessary — to probe per group G:
+
+      * every source S with an exact ``(S, G)`` listening entry **or** an
+        exact ``(S, G)`` hardware rule (a source only replayed, or only exact
+        in another group, belongs to the generic class of G and is not
+        probed again);
+      * one generic source guaranteed not to be any exact source of G.
+
+    Total probe count is bounded by
+    ``|exact (S,G) listening keys| + |exact (S,G) rule keys| + |groups|``,
+    i.e. linear in the actual source-group keys and the number of groups —
+    never the old ``groups × sources`` product.
+
+    Result shape (compact; only mismatch details are persisted)::
+
+        {"all_correct": bool, "problem_count": int,
+         "probe_count": int, "exact_probe_count": int,
+         "generic_probe_count": int,
+         "groups": [{"group", "exact": [frame...], "generic": frame,
+                     "problem_count": int, "all_correct": bool}]}
+    """
+    l_idx, h_idx = make_indexes(listening, rules)
+    l_exact, _l_star = l_idx
+    h_exact, _h_star = h_idx
+
+    groups = sorted(
+        {g for (_s, g) in l_exact} | {g for (_s, g) in h_exact}
+        | {e["group"] for e in listening or []}
+        | {r["group"] for r in rules or []},
+        key=_ip_key,
+    )
+
+    # Replayed (S, G) pairs: a replayed source only matters where it actually
+    # has traffic.  It is probed exactly once per such group; if the pair is
+    # already an exact key it is part of that group's exact probe set anyway.
+    replay_pairs: set[tuple[str, str]] = set()
+    if extra_sources:
+        # Backwards-compatible call: audit_all_sources(listening, rules,
+        # extra_sources=[...]) historically only carried sources; callers that
+        # know the group pass (source, group) tuples.
+        for item in extra_sources:
+            if isinstance(item, tuple):
+                replay_pairs.add(item)
+
+    group_reports: list[dict] = []
+    problem_count = 0
+    exact_count = 0
+    generic_count = 0
+
+    for group in groups:
+        exact_srcs = {s for (s, g) in l_exact if g == group}
+        exact_srcs |= {s for (s, g) in h_exact if g == group}
+        exact_srcs |= {s for (s, g) in replay_pairs if g == group}
+
+        exact_probes: list[dict] = []
+        for src in sorted(exact_srcs, key=_ip_key):
+            res = _probe({"source": src, "group": group},
+                         l_idx, h_idx, "specific")
+            exact_probes.append(res)
+            exact_count += 1
+            if not res["correct"]:
+                problem_count += 1
+
+        generic_src = _unused_source(exact_srcs)
+        generic_probe = _probe({"source": generic_src, "group": group},
+                               l_idx, h_idx, "generic")
+        generic_count += 1
+        if not generic_probe["correct"]:
+            problem_count += 1
+
+        group_problems = sum(1 for p in exact_probes if not p["correct"])
+        group_problems += 0 if generic_probe["correct"] else 1
+        group_reports.append({
+            "group": group,
+            "exact": exact_probes,
+            "generic": generic_probe,
+            "problem_count": group_problems,
+            "all_correct": group_problems == 0,
+        })
+
+    return {
+        "all_correct": problem_count == 0,
+        "problem_count": problem_count,
+        "probe_count": exact_count + generic_count,
+        "exact_probe_count": exact_count,
+        "generic_probe_count": generic_count,
+        "groups": group_reports,
+    }
+
+
+def audit_mismatch_diagnostics(audit: dict) -> list[dict]:
+    """Persistable, linear-size failure diagnostics from an audit report.
+
+    For each group with mismatches: *all* mismatching exact (S, G) probes are
+    kept, while for the generic class ("every other source of this group") at
+    most one example is kept.  Every entry carries both the actual and the
+    required port sets.
+    """
+    diagnostics: list[dict] = []
+    for report in audit.get("groups", []):
+        if report.get("all_correct", True):
+            continue
+        bad_exact = [
+            {
+                "source": p["source"],
+                "group": p["group"],
+                "probe_kind": "specific",
+                "via": p["via"],
+                "hw_match": p["hw_match"],
+                "listening_match": p["listening_match"],
+                "actual_ports": p["actual_ports"],
+                "required_ports": p["required_ports"],
+            }
+            for p in report["exact"] if not p["correct"]
+        ]
+        generic_example = None
+        if not report["generic"]["correct"]:
+            p = report["generic"]
+            generic_example = {
+                "source": p["source"],
+                "group": p["group"],
+                "probe_kind": "generic",
+                "via": p["via"],
+                "hw_match": p["hw_match"],
+                "listening_match": p["listening_match"],
+                "actual_ports": p["actual_ports"],
+                "required_ports": p["required_ports"],
+            }
+        diagnostics.append({
+            "group": report["group"],
+            "exact_mismatches": bad_exact,
+            "generic_mismatch_example": generic_example,
+        })
+    return diagnostics
+
+
+def audit_summary(audit: dict) -> dict:
+    """Small payload-friendly summary (no per-probe rows)."""
+    return {
+        "all_correct": audit["all_correct"],
+        "problem_count": audit["problem_count"],
+        "probe_count": audit["probe_count"],
+        "exact_probe_count": audit["exact_probe_count"],
+        "generic_probe_count": audit["generic_probe_count"],
+        "groups_total": len(audit["groups"]),
+        "groups_with_problems": sum(
+            1 for g in audit["groups"] if not g["all_correct"]),
+    }

@@ -152,6 +152,9 @@ label { font-size: 13.5px; color: #1e293b; }
   border: 1px dashed #6ee7b7; border-radius: 8px; color: #065f46; font-weight: 600; }
 .ok-panel { background: #f0fdf4; border: 1px solid #86efac; border-radius: 8px;
   padding: 12px 14px; color: #166534; }
+.warn-panel { background: #fffbeb; border: 1px solid #fcd34d; border-radius: 8px;
+  padding: 12px 14px; color: #92400e; }
+.warn-panel h3 { color: #92400e; }
 .info-panel ul.plain { margin: 6px 0 0; padding-left: 20px; }
 .info-panel li { margin: 4px 0; }
 .diag-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
